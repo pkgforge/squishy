@@ -18,6 +18,6 @@ dwarfs = ["squishy/dwarfs"]
 
 [dependencies]
 squishy = { path = "../squishy", version = "0.5.3", features = ["appimage", "rayon"] }
-clap = { version = "4.6.1", features = ["cargo", "derive"] }
+clap = { version = "4.6.10", features = ["cargo", "derive"] }
 goblin = { version = "0.10.7", default-features = false, features = ["elf32", "elf64", "endian_fd", "std"] }
 rayon = "1.12.0"
