@@ -1,9 +1,15 @@
 name: squishy release
 
+# Started by release-plz once it has published a release, or by hand to
+# attach binaries to an existing one.
 on:
-  push:
-    tags:
-      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Release tag to attach the binaries to
+        type: string
+        required: true
+
 permissions:
   contents: write
 
@@ -28,9 +34,13 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
       - name: Set the release version
         shell: bash
-        run: echo "RELEASE_VERSION=${GITHUB_REF:11}" >> $GITHUB_ENV
+        env:
+          TAG: ${{ inputs.tag }}
+        run: echo "RELEASE_VERSION=${TAG#v}" >> "$GITHUB_ENV"
       - name: Install dependencies
         shell: bash
         run: |
@@ -72,5 +82,5 @@ jobs:
           file: squishy-${{ matrix.build.NAME }}*
           file_glob: true
           overwrite: true
-          tag: ${{ github.ref }}
+          tag: ${{ inputs.tag }}
           release_name: "squishy v${{ env.RELEASE_VERSION }}"
