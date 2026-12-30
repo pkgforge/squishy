@@ -1,18 +1,20 @@
 use std::{
-    fs::{self, Permissions},
-    os::unix::{self, fs::PermissionsExt},
+    fs,
+    path::{Path, PathBuf},
 };
 
 use clap::Parser;
 use cli::Args;
-use rayon::iter::ParallelIterator;
+use output::Output;
+use rayon::iter::{IntoParallelRefIterator, ParallelIterator};
 use squishy::{
     appimage::{get_offset, AppImage},
     error::SquishyError,
-    EntryKind, SquashFS,
+    EntryKind, SquashFS, SquashFSEntry,
 };
 
 mod cli;
+mod output;
 
 macro_rules! log {
     ($quiet:expr, $($arg:tt)*) => {
@@ -163,65 +165,64 @@ fn main() {
                 })
                 .unwrap();
 
-            squashfs.par_entries().for_each(|entry| {
-                if let Some(output_dir) = &write_path {
-                    let file_path = entry.path.strip_prefix("/").unwrap_or(&entry.path);
-                    let output_path = output_dir.join(file_path);
-                    fs::create_dir_all(output_path.parent().unwrap()).unwrap();
-
-                    match &entry.kind {
-                        EntryKind::File(squashfs_file) => {
-                            if output_path.exists() {
-                                return;
-                            }
-                            let _ = squashfs.write_file_with_permissions(
-                                squashfs_file,
-                                &output_path,
-                                entry.header,
-                            );
-                            log!(
-                                args.quiet,
-                                "Wrote {} to {}",
-                                entry.path.display(),
-                                output_path.display()
-                            );
-                        }
-                        EntryKind::Directory => {
-                            if output_path.exists() {
-                                return;
-                            }
-                            fs::create_dir_all(&output_path).unwrap();
-                            fs::set_permissions(
-                                &output_path,
-                                Permissions::from_mode(u32::from(entry.header.permissions)),
-                            )
-                            .unwrap();
-                            log!(
-                                args.quiet,
-                                "Wrote {} to {}",
-                                entry.path.display(),
-                                output_path.display()
-                            );
-                        }
-                        EntryKind::Symlink(ref e) => {
-                            if output_path.exists() {
-                                return;
-                            }
-                            let original_path = e.strip_prefix("/").unwrap_or(e);
-                            let _ = unix::fs::symlink(original_path, &output_path);
-                            log!(
-                                args.quiet,
-                                "Wrote {} to {}",
-                                entry.path.display(),
-                                output_path.display()
-                            );
-                        }
-                        _ => {}
-                    };
-                } else {
+            let entries: Vec<_> = squashfs.entries().collect();
+            let Some(output_dir) = write_path else {
+                for entry in &entries {
                     log!(args.quiet, "{}", entry.path.display());
                 }
+                return;
+            };
+            let mut output = open_output(&output_dir, entries.iter().map(|e| &e.path), args.quiet);
+            let report =
+                |entry: &SquashFSEntry, result: Result<Option<PathBuf>, SquishyError>| match result
+                {
+                    Ok(Some(path)) => log!(
+                        args.quiet,
+                        "Wrote {} to {}",
+                        entry.path.display(),
+                        path.display()
+                    ),
+                    Ok(None) => {}
+                    Err(e) => elog!(
+                        args.quiet,
+                        "Failed to write {}: {}",
+                        entry.path.display(),
+                        e
+                    ),
+                };
+
+            for entry in &entries {
+                if entry.kind == EntryKind::Directory {
+                    let mode = u32::from(entry.header.permissions);
+                    report(
+                        entry,
+                        output.create_dir(&entry.path, mode).map_err(Into::into),
+                    );
+                }
+            }
+            entries.par_iter().for_each(|entry| {
+                if let EntryKind::File(file) = &entry.kind {
+                    let write = || {
+                        let Some(path) = output.vacant(&entry.path)? else {
+                            return Ok(None);
+                        };
+                        squashfs.write_file_with_permissions(file, &path, entry.header)?;
+                        Ok(Some(path))
+                    };
+                    report(entry, write());
+                }
             });
+            for entry in &entries {
+                if let EntryKind::Symlink(target) = &entry.kind {
+                    report(
+                        entry,
+                        output.symlink(&entry.path, target).map_err(Into::into),
+                    );
+                }
+            }
+            if let Err(e) = output.finish() {
+                elog!(args.quiet, "Failed to set directory permissions: {}", e);
+            }
         }
         #[cfg(feature = "dwarfs")]
         cli::Commands::DwarfsExtract {
@@ -229,7 +230,7 @@ fn main() {
             file,
             write,
         } => {
-            use squishy::dwarfs::{DwarFS, DwarFSEntryKind};
+            use squishy::dwarfs::{DwarFS, DwarFSEntry, DwarFSEntryKind};
 
             let write_path = if let Some(write) = write {
                 if let Some(path) = write {
@@ -254,72 +255,88 @@ fn main() {
 
             let entries: Vec<_> = dwarfs.entries().collect();
 
-            for entry in &entries {
-                if let Some(output_dir) = &write_path {
-                    let file_path = entry.path.strip_prefix("/").unwrap_or(&entry.path);
-                    let output_path = output_dir.join(file_path);
-
-                    match &entry.kind {
-                        DwarFSEntryKind::File => {
-                            if output_path.exists() {
-                                continue;
-                            }
-                            fs::create_dir_all(output_path.parent().unwrap()).unwrap();
-                            match dwarfs.write_file_with_permissions(entry, &output_path) {
-                                Ok(_) => {
-                                    log!(
-                                        args.quiet,
-                                        "Wrote {} to {}",
-                                        entry.path.display(),
-                                        output_path.display()
-                                    );
-                                }
-                                Err(e) => {
-                                    elog!(
-                                        args.quiet,
-                                        "Failed to write {}: {}",
-                                        entry.path.display(),
-                                        e
-                                    );
-                                }
-                            }
-                        }
-                        DwarFSEntryKind::Directory => {
-                            if output_path.exists() {
-                                continue;
-                            }
-                            fs::create_dir_all(&output_path).unwrap();
-                            fs::set_permissions(&output_path, Permissions::from_mode(entry.mode))
-                                .unwrap();
-                            log!(
-                                args.quiet,
-                                "Created dir {} at {}",
-                                entry.path.display(),
-                                output_path.display()
-                            );
-                        }
-                        DwarFSEntryKind::Symlink(target) => {
-                            if output_path.exists() {
-                                continue;
-                            }
-                            fs::create_dir_all(output_path.parent().unwrap()).unwrap();
-                            let target_path = target.strip_prefix("/").unwrap_or(target);
-                            let _ = unix::fs::symlink(target_path, &output_path);
-                            log!(
-                                args.quiet,
-                                "Linked {} -> {}",
-                                entry.path.display(),
-                                target.display()
-                            );
-                        }
-                        _ => {}
-                    }
-                } else {
+            let Some(output_dir) = write_path else {
+                for entry in &entries {
                     log!(args.quiet, "{}", entry.path.display());
                 }
+                return;
+            };
+            let mut output = open_output(&output_dir, entries.iter().map(|e| &e.path), args.quiet);
+            let failed = |entry: &DwarFSEntry, e: SquishyError| {
+                elog!(
+                    args.quiet,
+                    "Failed to write {}: {}",
+                    entry.path.display(),
+                    e
+                );
+            };
+
+            for entry in &entries {
+                if entry.kind == DwarFSEntryKind::Directory {
+                    match output.create_dir(&entry.path, entry.mode) {
+                        Ok(Some(path)) => log!(
+                            args.quiet,
+                            "Created dir {} at {}",
+                            entry.path.display(),
+                            path.display()
+                        ),
+                        Ok(None) => {}
+                        Err(e) => failed(entry, e.into()),
+                    }
+                }
+            }
+            for entry in &entries {
+                if entry.kind == DwarFSEntryKind::File {
+                    let path = match output.vacant(&entry.path) {
+                        Ok(Some(path)) => path,
+                        Ok(None) => continue,
+                        Err(e) => {
+                            failed(entry, e.into());
+                            continue;
+                        }
+                    };
+                    match dwarfs.write_file_with_permissions(entry, &path) {
+                        Ok(()) => log!(
+                            args.quiet,
+                            "Wrote {} to {}",
+                            entry.path.display(),
+                            path.display()
+                        ),
+                        Err(e) => failed(entry, e),
+                    }
+                }
+            }
+            for entry in &entries {
+                if let DwarFSEntryKind::Symlink(target) = &entry.kind {
+                    match output.symlink(&entry.path, target) {
+                        Ok(Some(_)) => log!(
+                            args.quiet,
+                            "Linked {} -> {}",
+                            entry.path.display(),
+                            target.display()
+                        ),
+                        Ok(None) => {}
+                        Err(e) => failed(entry, e.into()),
+                    }
+                }
+            }
+            if let Err(e) = output.finish() {
+                elog!(args.quiet, "Failed to set directory permissions: {}", e);
             }
         }
     }
+}
+
+/// Checks the image's entry paths and exits when extracting them is unsafe.
+fn open_output<'a, 'p>(
+    dir: &'a Path,
+    paths: impl Iterator<Item = &'p PathBuf>,
+    quiet: bool,
+) -> Output<'a> {
+    Output::new(dir, paths.map(PathBuf::as_path)).unwrap_or_else(|e| {
+        elog!(quiet, "Refusing to extract: {}", e);
+        std::process::exit(-1);
+    })
 }
 
 fn get_output_filename(

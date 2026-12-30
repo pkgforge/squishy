@@ -20,6 +20,8 @@ pub mod dwarfs;
 
 pub mod error;
 
+pub mod extract;
+
 pub type Result<T> = std::result::Result<T, SquishyError>;
 
 /// The SquashFS struct provides an interface for reading and interacting with a SquashFS filesystem.
@@ -274,25 +276,26 @@ impl<'a> SquashFS<'a> {
     /// shipping read-only directories does not block its own extraction.
     /// Device nodes, pipes, and sockets are skipped; they describe the image's
     /// own environment and have no meaning on the host.
+    ///
+    /// An image with duplicate or escaping paths is rejected before anything is
+    /// written, and symlinks already inside `dest` are never followed.
     pub fn extract(&self, dest: &Path) -> Result<()> {
+        extract::check_paths(self.reader.files().map(|node| node.fullpath.as_path()))?;
         fs::create_dir_all(dest)?;
         let mut dirs = Vec::new();
+        let mut links = Vec::new();
 
         for node in self.reader.files() {
-            // Entries carry their absolute path inside the image
-            // ("/usr/bin/tool"); the root itself is already `dest`.
-            let Ok(relative) = node.fullpath.strip_prefix("/") else {
-                continue;
-            };
-            if relative.as_os_str().is_empty() {
+            // The root itself is already `dest`.
+            if node.fullpath == Path::new("/") {
                 continue;
             }
-            let path = dest.join(relative);
 
             match &node.inner {
                 InnerNode::File(file) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
+                    let path = extract::prepare_path(dest, &node.fullpath)?;
+                    if fs::symlink_metadata(&path).is_ok_and(|m| m.is_symlink()) {
+                        fs::remove_file(&path)?;
                     }
                     let mut out = File::create(&path)?;
                     let mut source = self.reader.file(file).reader();
@@ -302,20 +305,22 @@ impl<'a> SquashFS<'a> {
                         Permissions::from_mode(u32::from(node.header.permissions)),
                     )?;
                 }
-                InnerNode::Symlink(link) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    let _ = fs::remove_file(&path);
-                    symlink(&link.link, &path)?;
-                }
+                InnerNode::Symlink(link) => links.push((&node.fullpath, &link.link)),
                 InnerNode::Dir(_) => {
-                    fs::create_dir_all(&path)?;
+                    let path = extract::prepare_path(dest, &node.fullpath)?;
+                    extract::create_dir(&path)?;
                     dirs.push((path, node.header.permissions));
                 }
                 InnerNode::CharacterDevice(_) | InnerNode::BlockDevice(_) => {}
                 InnerNode::NamedPipe | InnerNode::Socket => {}
             }
+        }
+
+        // Created last so that no other entry can be written through them.
+        for (fullpath, target) in links {
+            let path = extract::prepare_path(dest, fullpath)?;
+            let _ = fs::remove_file(&path);
+            symlink(target, &path)?;
         }
 
         for (path, permissions) in dirs {
@@ -466,5 +471,88 @@ mod tests {
                 & 0o777,
             0o555
         );
+    }
+
+    /// Builds an image holding the symlink `/a` and a second entry `/b`, then
+    /// renames `/b` to `/a`, which `FilesystemWriter` refuses to do itself.
+    fn write_duplicate_image(path: &Path, target: &Path, second_is_dir: bool) {
+        let mut fs = FilesystemWriter::default();
+        fs.push_symlink(target, "/a", header(0o777)).unwrap();
+        let body = Cursor::new(b"escaped".to_vec());
+        let inode_type = if second_is_dir {
+            fs.push_dir("/b", header(0o755)).unwrap();
+            fs.push_file(body, "/b/victim", header(0o644)).unwrap();
+            1
+        } else {
+            fs.push_file(body, "/b", header(0o644)).unwrap();
+            2
+        };
+        let mut image = Cursor::new(Vec::new());
+        fs.write(&mut image).unwrap();
+        let mut image = image.into_inner();
+
+        // A directory entry stores its type, name length minus one, and name.
+        let entry = [inode_type, 0, 0, 0, b'b'];
+        let found: Vec<_> = (0..image.len() - entry.len())
+            .filter(|&i| image[i..].starts_with(&entry))
+            .collect();
+        assert_eq!(found.len(), 1);
+        image[found[0] + 4] = b'a';
+        fs::write(path, image).unwrap();
+    }
+
+    #[test]
+    fn extract_rejects_duplicate_names() {
+        for second_is_dir in [true, false] {
+            let dir = TempDir::new().unwrap();
+            let outside = dir.path().join("outside");
+            let victim = outside.join("victim");
+            fs::create_dir(&outside).unwrap();
+            fs::write(&victim, "original").unwrap();
+
+            let image = dir.path().join("evil.squashfs");
+            let target = if second_is_dir { &outside } else { &victim };
+            write_duplicate_image(&image, target, second_is_dir);
+
+            let dest = dir.path().join("out");
+            let squashfs = SquashFS::from_path(&image).unwrap();
+            assert_eq!(
+                squashfs
+                    .entries()
+                    .filter(|e| e.path == Path::new("/a"))
+                    .count(),
+                2
+            );
+            assert!(squashfs.extract(&dest).is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"original");
+            assert!(!dest.exists());
+        }
+    }
+
+    #[test]
+    fn extract_does_not_follow_existing_symlinks() {
+        let dir = TempDir::new().unwrap();
+        let image = dir.path().join("demo.squashfs");
+        write_image(&image);
+        let squashfs = SquashFS::from_path(&image).unwrap();
+        let outside = dir.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+
+        let dest = dir.path().join("parent");
+        fs::create_dir(&dest).unwrap();
+        symlink(&outside, dest.join("usr")).unwrap();
+        assert!(squashfs.extract(&dest).is_err());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+
+        let dest = dir.path().join("file");
+        fs::create_dir_all(dest.join("usr/bin")).unwrap();
+        symlink(outside.join("tool"), dest.join("usr/bin/tool")).unwrap();
+        squashfs.extract(&dest).unwrap();
+        assert!(dest
+            .join("usr/bin/tool")
+            .symlink_metadata()
+            .unwrap()
+            .is_file());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 }

@@ -726,6 +726,7 @@ dependencies = [
  "goblin",
  "rayon",
  "squishy",
+ "tempfile",
 ]
 
 [[package]]
