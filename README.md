@@ -125,6 +125,22 @@ squishy unsquashfs path/to/app.AppImage -w /output/path
 - `--appstream`: Extract AppStream metadata
 - `--write`: Write files to disk (optional path argument)
 
+## Fuzzing
+
+`fuzz/` holds a [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) target for
+each parser of untrusted images. `fuzz/src/lib.rs` describes what they check.
+
+```bash
+mkdir -p fuzz/corpus/dwarfs
+cargo +nightly fuzz run --target x86_64-unknown-linux-gnu dwarfs fuzz/corpus/dwarfs fuzz/seeds/dwarfs -- -max_total_time=60
+```
+
+CI fuzzes every target each night and keeps an input that breaks squishy as an
+artifact of the run. After fixing the bug, move the input to
+`fuzz/seeds/<target>/` under a name that says what it does.
+`cargo test --manifest-path fuzz/Cargo.toml` replays every seed on a stable
+toolchain.
+
 ## License
 
 This project is licensed under the [MIT] License - see the [LICENSE](LICENSE) file for details.

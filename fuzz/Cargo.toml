@@ -1,0 +1,55 @@
+[package]
+name = "squishy-fuzz"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4.13"
+squishy = { path = "../squishy", features = ["appimage", "dwarfs"] }
+tempfile = "3.27.0"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
+
+# backhand adds offsets from the image without checking them. A release build of
+# squishy wraps around and fails to read, which is not worth stopping for.
+[profile.dev.package.backhand]
+overflow-checks = false
+
+# cargo-fuzz turns debug assertions on, and with them the overflow checks. Cargo
+# only turns the latter off explicitly where it knows about the former.
+[profile.release.package.backhand]
+debug-assertions = true
+overflow-checks = false
+
+[[bin]]
+name = "appimage"
+path = "fuzz_targets/appimage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "dwarfs"
+path = "fuzz_targets/dwarfs.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "paths"
+path = "fuzz_targets/paths.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "squashfs"
+path = "fuzz_targets/squashfs.rs"
+test = false
+doc = false
+bench = false
