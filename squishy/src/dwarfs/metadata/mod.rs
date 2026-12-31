@@ -49,7 +49,7 @@ impl<'de, T: de::Deserialize<'de>> de::Deserialize<'de> for DenseMap<T> {
             where
                 A: de::MapAccess<'de>,
             {
-                let len = map.size_hint().unwrap_or(0) + 1;
+                let len = map.size_hint().unwrap_or(0).min(i16::MAX as usize) + 1;
                 let mut vecmap = Vec::with_capacity(len);
                 while let Some((k, v)) = map.next_entry::<i16, T>()? {
                     let k = usize::try_from(k).map_err(|_| {

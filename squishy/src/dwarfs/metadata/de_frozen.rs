@@ -8,11 +8,13 @@ type Result<T, E = Error> = std::result::Result<T, E>;
 type Error = de::value::Error;
 
 /// The offset type we use to index into metadata bytes.
-pub(crate) type Offset = u32;
+///
+/// Every length and distance in the input is at most 32 bits wide, so sums of
+/// them cannot overflow this.
+pub(crate) type Offset = u64;
 
 fn to_usize(offset: Offset) -> usize {
-    const _: () = assert!(size_of::<Offset>() <= size_of::<usize>());
-    offset as usize
+    usize::try_from(offset).unwrap_or(usize::MAX)
 }
 
 pub(crate) fn deserialize<T: de::DeserializeOwned>(schema: &Schema, bytes: &[u8]) -> Result<T> {
@@ -34,7 +36,7 @@ struct Source<'a> {
 
 impl Source<'_> {
     fn load_bit(&self, base_bit: Offset) -> Result<bool> {
-        let (byte_idx, bit_idx) = (to_usize(base_bit) / 8, base_bit % 8);
+        let (byte_idx, bit_idx) = (to_usize(base_bit / 8), base_bit % 8);
         let b = *self
             .bytes
             .get(byte_idx)
@@ -43,9 +45,11 @@ impl Source<'_> {
     }
 
     fn load_bits(&self, base_bit: Offset, bits: u16) -> Result<u64> {
-        debug_assert!(bits > 0);
         debug_assert!(bits <= 64);
-        let (byte_idx, bit_start) = (to_usize(base_bit) / 8, base_bit as u16 % 8);
+        if bits == 0 {
+            return Ok(0);
+        }
+        let (byte_idx, bit_start) = (to_usize(base_bit / 8), (base_bit % 8) as u16);
         let last_byte_idx = (base_bit + Offset::from(bits) - 1) / 8;
         if to_usize(last_byte_idx) >= self.bytes.len() {
             return Err(de::Error::custom("bits location overflow"));
@@ -79,7 +83,7 @@ struct Deserializer<'a, 'de> {
     storage_start: Offset,
 }
 
-impl<'de> Deserializer<'_, 'de> {
+impl<'a, 'de> Deserializer<'a, 'de> {
     fn field_deserializer(&self, i: i16) -> Self {
         let (layout, offset_bits) = if let Some(field) = self.layout.and_then(|l| l.fields.get(i)) {
             (
@@ -99,6 +103,29 @@ impl<'de> Deserializer<'_, 'de> {
 
     fn deserialize_field<T: de::Deserialize<'de>>(&self, i: i16) -> Result<T> {
         de::Deserialize::deserialize(self.field_deserializer(i))
+    }
+
+    fn collection(self) -> Result<CollectionDeserializer<'a, 'de>> {
+        let distance = self.deserialize_field::<u32>(1)?;
+        let len = self.deserialize_field::<u32>(2)?;
+        // Elements that are all zero take no space, so nothing else would stop
+        // a tiny input from asking for billions of them.
+        if to_usize(len.into()) > self.src.bytes.len().saturating_mul(8) {
+            return Err(de::Error::custom("collection length overflow"));
+        }
+        let elem_layout = self.layout.and_then(|l| {
+            let id = l.fields.get(3)?.layout_id;
+            Some(self.src.schema.layouts.get(id).expect("validated"))
+        });
+        Ok(CollectionDeserializer {
+            elem_de: Self {
+                src: self.src,
+                layout: elem_layout,
+                bit_offset: 0,
+                storage_start: self.storage_start + Offset::from(distance),
+            },
+            len,
+        })
     }
 }
 
@@ -171,13 +198,11 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, 'de> {
         let distance = self.deserialize_field::<u32>(1)?;
         let len = self.deserialize_field::<u32>(2)?;
 
-        let content = (|| {
-            let start = self.storage_start.checked_add(distance)?;
-            let end = start.checked_add(len)?;
-            self.src
-                .bytes
-                .get(usize::try_from(start).ok()?..usize::try_from(end).ok()?)
-        })()
+        let content = {
+            let start = self.storage_start + Offset::from(distance);
+            let end = start + Offset::from(len);
+            self.src.bytes.get(to_usize(start)..to_usize(end))
+        }
         .ok_or_else(|| <Error as de::Error>::custom("string offset or length overflow"))?;
         visitor.visit_borrowed_bytes(content)
     }
@@ -186,42 +211,14 @@ impl<'de> de::Deserializer<'de> for Deserializer<'_, 'de> {
     where
         V: de::Visitor<'de>,
     {
-        let distance = self.deserialize_field::<u32>(1)?;
-        let len = self.deserialize_field::<u32>(2)?;
-        let elem_layout = self.layout.and_then(|l| {
-            let id = l.fields.get(3)?.layout_id;
-            Some(self.src.schema.layouts.get(id).expect("validated"))
-        });
-        visitor.visit_seq(CollectionDeserializer {
-            elem_de: Self {
-                src: self.src,
-                layout: elem_layout,
-                bit_offset: 0,
-                storage_start: self.storage_start + distance,
-            },
-            len,
-        })
+        visitor.visit_seq(self.collection()?)
     }
 
     fn deserialize_map<V>(self, visitor: V) -> Result<V::Value>
     where
         V: de::Visitor<'de>,
     {
-        let distance = self.deserialize_field::<u32>(1)?;
-        let len = self.deserialize_field::<u32>(2)?;
-        let elem_layout = self.layout.and_then(|l| {
-            let id = l.fields.get(3)?.layout_id;
-            Some(self.src.schema.layouts.get(id).expect("validated"))
-        });
-        visitor.visit_map(CollectionDeserializer {
-            elem_de: Self {
-                src: self.src,
-                layout: elem_layout,
-                bit_offset: 0,
-                storage_start: self.storage_start + distance,
-            },
-            len,
-        })
+        visitor.visit_map(self.collection()?)
     }
 
     fn deserialize_option<V>(self, visitor: V) -> Result<V::Value>

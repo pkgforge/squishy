@@ -384,16 +384,16 @@ impl ArchiveIndex {
                 .filter(|_| opts.packed_shared_files_table)
             {
                 trace_time!("unpack shared files");
-                let unpacked_len = std::iter::zip(shared, 2..)
-                    .try_fold(0u32, |sum, (&cnt, dups)| {
-                        cnt.checked_mul(dups)?.checked_add(sum)
-                    })
+                // Each value is how often its index repeats, less the minimum of 2.
+                let unpacked_len = shared
+                    .iter()
+                    .try_fold(0u32, |sum, &cnt| cnt.checked_add(2)?.checked_add(sum))
                     .filter(|&n| n < m.inodes.len() as u32)
                     .context("length overflow for packed shared files")?;
                 let mut unpacked = Vec::with_capacity(unpacked_len as usize);
                 unpacked.extend(
-                    std::iter::zip(shared, 2usize..)
-                        .flat_map(|(&cnt, dups)| std::iter::repeat_n(cnt, dups)),
+                    std::iter::zip(0u32.., shared)
+                        .flat_map(|(idx, &cnt)| std::iter::repeat_n(idx, cnt as usize + 2)),
                 );
                 m.shared_files_table = Some(unpacked);
             }
@@ -489,11 +489,17 @@ impl ArchiveIndex {
                     let pos = u32::try_from(out_len).ok().context(msg_decode)?;
                     out_index.push(pos);
                 }
-                debug_assert_eq!(out_index.len(), tbl.index.len());
+                debug_assert_eq!(out_index.len(), tbl.index.len().max(1));
                 out_buf.truncate(out_len);
 
                 tbl.buffer = out_buf.into();
                 tbl.index = out_index;
+            } else {
+                for w in tbl.index.windows(2) {
+                    str::from_utf8(&tbl.buffer[w[0] as usize..w[1] as usize])
+                        .ok()
+                        .context(msg_decode)?;
+                }
             }
             Ok(())
         }
@@ -515,6 +521,12 @@ impl ArchiveIndex {
             "failed to parse compact_symlinks.symtab",
             "failed to decode compact_symlinks.buffer using symtab",
         )?;
+
+        for s in m.names.iter().chain(&m.symlinks) {
+            str::from_utf8(s)
+                .ok()
+                .context("names and symlinks must be UTF-8")?;
+        }
 
         // Validate contents.
         {
@@ -602,6 +614,20 @@ impl ArchiveIndex {
             }
 
             (dir_entries[0].inode_num == 0).or_context("invalid dir_entries[0].inode_num")?;
+
+            // Every directory but the root has exactly one parent, or walking
+            // the tree would never end.
+            (m.directories[0].first_entry >= 1).or_context("root directory contains itself")?;
+            m.directories
+                .is_sorted_by_key(|d| d.first_entry)
+                .or_context("directories.first_entry is not sorted")?;
+            let mut has_parent = vec![false; self.inode_tally.symlink_start as usize];
+            has_parent[0] = true;
+            for ent in &dir_entries[1..] {
+                if let Some(seen) = has_parent.get_mut(ent.inode_num as usize) {
+                    (!std::mem::replace(seen, true)).or_context("directory has several parents")?;
+                }
+            }
         }
 
         Ok(())
@@ -647,7 +673,6 @@ impl ArchiveIndex {
 
     /// Get an iterator over all inodes in the archive.
     #[inline]
-    #[must_use]
     pub fn inodes(&self) -> impl ExactSizeIterator<Item = Inode<'_>> + DoubleEndedIterator + '_ {
         let cnt = self.metadata().inodes.len() as u32;
         (0..cnt).map(|inode_num| Inode {
@@ -658,7 +683,6 @@ impl ArchiveIndex {
 
     /// Get an iterator over all directory inodes in the archive.
     #[inline]
-    #[must_use]
     pub fn directories(&self) -> impl ExactSizeIterator<Item = Dir<'_>> + DoubleEndedIterator + '_ {
         let cnt = self.inode_tally.symlink_start;
         (0..cnt).map(|inode_num| {

@@ -98,3 +98,18 @@ fn dwarfs_extract_refuses_duplicate_names() {
 fn dwarfs_extract_refuses_parent_names() {
     Extraction::run("dwarfs-extract", "dotdot.dwarfs").assert_refused();
 }
+
+/// The files of `shared` hold the first letter of their names, and its table of
+/// files with the same contents is packed.
+#[cfg(feature = "dwarfs")]
+#[test]
+fn dwarfs_extract_reads_packed_shared_files() {
+    let run = Extraction::run("dwarfs-extract", "shared.dwarfs");
+    assert!(run.output.status.success());
+    let names = [
+        "a1", "a2", "b1", "b2", "b3", "b4", "c1", "c2", "c3", "unique",
+    ];
+    for name in names {
+        assert_eq!(fs::read(run.out(name)).unwrap(), &name.as_bytes()[..1]);
+    }
+}

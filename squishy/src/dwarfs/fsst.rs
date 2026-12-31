@@ -140,7 +140,7 @@ impl Decoder {
     #[inline]
     #[must_use]
     pub fn max_decode_len(input_len: usize) -> usize {
-        input_len.checked_mul(8).unwrap_or(usize::MAX)
+        input_len.saturating_mul(8)
     }
 
     #[inline]

@@ -61,9 +61,11 @@ impl<'a> SquashFS<'a> {
     where
         R: Read + Seek + Send + 'a,
     {
-        let offset = offset.unwrap_or(
-            Self::find_squashfs_offset(&mut reader).map_err(|_| SquishyError::NoSquashFsFound)?,
-        );
+        let offset = match offset {
+            Some(offset) => offset,
+            None => Self::find_squashfs_offset(&mut reader)
+                .map_err(|_| SquishyError::NoSquashFsFound)?,
+        };
         let reader = FilesystemReader::from_reader_with_offset(reader, offset)
             .map_err(|e| SquishyError::InvalidSquashFS(e.to_string()))?;
 
@@ -78,7 +80,7 @@ impl<'a> SquashFS<'a> {
     /// # Returns
     /// A SquashFS instance if the SquashFS data is found and valid, or an error if it is not.
     pub fn from_path<P: AsRef<Path> + ?Sized>(path: &'a P) -> Result<Self> {
-        let file = File::open(path).unwrap();
+        let file = File::open(path)?;
         let reader = BufReader::new(file);
         SquashFS::new(reader, None)
     }
@@ -95,7 +97,7 @@ impl<'a> SquashFS<'a> {
         path: &'a P,
         offset: u64,
     ) -> Result<Self> {
-        let file = File::open(path).unwrap();
+        let file = File::open(path)?;
         let reader = BufReader::new(file);
         SquashFS::new(reader, Some(offset))
     }
@@ -208,13 +210,8 @@ impl<'a> SquashFS<'a> {
         for node in self.reader.files() {
             if node.fullpath == path {
                 if let InnerNode::File(file) = &node.inner {
-                    let mut reader = self.reader.file(file).reader().bytes();
                     let mut contents = Vec::new();
-
-                    while let Some(Ok(byte)) = reader.next() {
-                        contents.push(byte);
-                    }
-
+                    self.reader.file(file).reader().read_to_end(&mut contents)?;
                     return Ok(contents);
                 }
             }

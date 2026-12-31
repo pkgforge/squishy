@@ -189,7 +189,7 @@ impl DwarFS {
         })?;
 
         file.read_to_vec(&mut self.archive)
-            .map_err(|e| SquishyError::Io(e))
+            .map_err(SquishyError::Io)
     }
 
     /// Writes the contents of the specified file from the DwarFS filesystem

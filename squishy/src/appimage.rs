@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     fs::File,
     io::{Read, Seek, SeekFrom},
     path::{Path, PathBuf},
@@ -90,30 +91,35 @@ pub enum AppImageEntryKind {
 /// Offset of the appimage, or an error if it fails to parse Elf
 pub fn get_offset<P: AsRef<Path>>(path: P) -> std::io::Result<u64> {
     let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+
+    let invalid = |e| std::io::Error::new(std::io::ErrorKind::InvalidData, e);
 
     let mut elf_header_raw = [0; 64];
     file.read_exact(&mut elf_header_raw)?;
+    let header = Elf::parse_header(&elf_header_raw).map_err(invalid)?;
 
-    let section_table_offset = u64::from_le_bytes(elf_header_raw[40..48].try_into().unwrap());
-    let section_count = u16::from_le_bytes(elf_header_raw[60..62].try_into().unwrap());
+    let section_table_end = header
+        .e_shoff
+        .checked_add(u64::from(header.e_shentsize) * u64::from(header.e_shnum))
+        .filter(|&end| end <= file_len)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "ELF section table is outside the file",
+            )
+        })?;
 
-    let section_table_size = section_count as u64 * 64;
-    let required_bytes = section_table_offset + section_table_size;
-
-    let mut header_data = vec![0; required_bytes as usize];
+    let mut header_data = vec![0; section_table_end as usize];
     file.seek(SeekFrom::Start(0))?;
     file.read_exact(&mut header_data)?;
 
-    let elf = Elf::parse(&header_data)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-
-    let section_table_end =
-        elf.header.e_shoff + (elf.header.e_shentsize as u64 * elf.header.e_shnum as u64);
+    let elf = Elf::parse(&header_data).map_err(invalid)?;
 
     let last_section_end = elf
         .section_headers
         .last()
-        .map(|section| section.sh_offset + section.sh_size)
+        .map(|section| section.sh_offset.saturating_add(section.sh_size))
         .unwrap_or(0);
 
     Ok(section_table_end.max(last_section_end))
@@ -141,7 +147,7 @@ pub fn detect_filesystem_type<P: AsRef<Path>>(path: P, offset: u64) -> Result<Fi
 
     // Check DwarFS magic (6 bytes)
     #[cfg(feature = "dwarfs")]
-    if &magic == DWARFS_MAGIC {
+    if magic == DWARFS_MAGIC {
         return Ok(FilesystemType::DwarFS);
     }
 
@@ -149,6 +155,8 @@ pub fn detect_filesystem_type<P: AsRef<Path>>(path: P, offset: u64) -> Result<Fi
 }
 
 /// The internal filesystem representation for AppImage
+// Boxing the larger variant would break the public API.
+#[allow(clippy::large_enum_variant)]
 pub enum AppImageFS<'a> {
     SquashFS(SquashFS<'a>),
     #[cfg(feature = "dwarfs")]
@@ -173,7 +181,7 @@ impl<'a> AppImage<'a> {
         path: &'a P,
         offset: Option<u64>,
     ) -> Result<Self> {
-        let offset = offset.unwrap_or(get_offset(path)?);
+        let offset = offset.map_or_else(|| get_offset(path), Ok)?;
         let fs_type = detect_filesystem_type(path, offset)?;
 
         let fs = match fs_type {
@@ -207,7 +215,7 @@ impl<'a> AppImage<'a> {
         path: &'a P,
         offset: Option<u64>,
     ) -> Result<Self> {
-        let offset = offset.unwrap_or(get_offset(path)?);
+        let offset = offset.map_or_else(|| get_offset(path), Ok)?;
         let squashfs = SquashFS::from_path_with_offset(path, offset).map_err(|_| {
             SquishyError::InvalidSquashFS(
                 "Couldn't find squashfs. Try providing valid offset.".to_owned(),
@@ -232,7 +240,7 @@ impl<'a> AppImage<'a> {
         path: P,
         offset: Option<u64>,
     ) -> Result<Self> {
-        let offset = offset.unwrap_or(get_offset(&path)?);
+        let offset = offset.map_or_else(|| get_offset(&path), Ok)?;
         let dwarfs = DwarFS::from_path_with_offset(path, offset)?;
         Ok(AppImage {
             filter,
@@ -362,17 +370,17 @@ impl<'a> AppImage<'a> {
         appstream.and_then(|entry| self.resolve_symlink(entry))
     }
 
-    /// Resolve symlink to final target entry
-    fn resolve_symlink(&self, entry: AppImageEntry) -> Option<AppImageEntry> {
-        match &entry.kind {
-            AppImageEntryKind::Symlink(target) => {
-                let target = target.clone();
-                self.entries()
-                    .find(|e| e.path == target)
-                    .and_then(|e| self.resolve_symlink(e))
+    /// Resolve symlink to final target entry, or `None` if it is broken or
+    /// part of a cycle
+    fn resolve_symlink(&self, mut entry: AppImageEntry) -> Option<AppImageEntry> {
+        let mut visited = HashSet::new();
+        while let AppImageEntryKind::Symlink(target) = &entry.kind {
+            if !visited.insert(target.clone()) {
+                return None;
             }
-            _ => Some(entry),
+            entry = self.entries().find(|e| e.path == *target)?;
         }
+        Some(entry)
     }
 
     /// Find DirIcon at AppImage root
@@ -385,7 +393,7 @@ impl<'a> AppImage<'a> {
     fn filter_path(&self, path: &str) -> bool {
         self.filter
             .as_ref()
-            .map_or(true, |filter| path.contains(filter))
+            .is_none_or(|filter| path.contains(filter))
     }
 
     /// Find largest png (preferred) or svg icon in /usr/share/icons, filtered
@@ -507,9 +515,15 @@ impl<'a> AppImage<'a> {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use std::{
+        fs::{self, File},
+        path::{Path, PathBuf},
+    };
 
-    use super::{desktop_rank, is_desktop_file};
+    use backhand::{FilesystemWriter, NodeHeader};
+    use tempfile::TempDir;
+
+    use super::{desktop_rank, get_offset, is_desktop_file, AppImage};
 
     fn ranked(paths: &[&str], filter: Option<&str>) -> Vec<PathBuf> {
         let mut paths: Vec<PathBuf> = paths.iter().map(PathBuf::from).collect();
@@ -539,10 +553,7 @@ mod tests {
             ],
             Some("steam"),
         );
-        assert_eq!(
-            order[0],
-            Path::new("/usr/share/applications/steam.desktop")
-        );
+        assert_eq!(order[0], Path::new("/usr/share/applications/steam.desktop"));
     }
 
     #[test]
@@ -554,10 +565,7 @@ mod tests {
             ],
             None,
         );
-        assert_eq!(
-            order[0],
-            Path::new("/usr/share/applications/steam.desktop")
-        );
+        assert_eq!(order[0], Path::new("/usr/share/applications/steam.desktop"));
     }
 
     #[test]
@@ -575,5 +583,38 @@ mod tests {
     fn rejects_embedded_header_substring() {
         assert!(!is_desktop_file(b"binary junk [Desktop Entry] more junk"));
         assert!(!is_desktop_file(b"\x7fELF\x00[Desktop Entry]\x00"));
+    }
+
+    #[test]
+    fn symlink_cycles_resolve_to_nothing() {
+        let dir = TempDir::new().unwrap();
+        let image = dir.path().join("image");
+        let header = NodeHeader::new(0o777, 0, 0, 0);
+        let mut writer = FilesystemWriter::default();
+        for (target, path) in [
+            (".DirIcon", ".DirIcon"),
+            ("b.desktop", "a.desktop"),
+            ("a.desktop", "b.desktop"),
+        ] {
+            writer.push_symlink(target, path, header).unwrap();
+        }
+        writer.write(File::create(&image).unwrap()).unwrap();
+
+        let mut appimage = AppImage::new(None, &image, Some(0)).unwrap();
+        assert!(appimage.find_icon().is_none());
+        assert!(appimage.find_desktop().is_none());
+    }
+
+    #[test]
+    fn get_offset_rejects_section_table_outside_the_file() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("app");
+        let mut elf = fs::read(std::env::current_exe().unwrap()).unwrap();
+        elf.truncate(4096);
+        for offset in [4096, u64::MAX / 2, u64::MAX] {
+            elf[40..48].copy_from_slice(&offset.to_le_bytes());
+            fs::write(&path, &elf).unwrap();
+            assert!(get_offset(&path).is_err());
+        }
     }
 }

@@ -723,7 +723,6 @@ name = "squishy-cli"
 version = "0.5.3"
 dependencies = [
  "clap",
- "goblin",
  "rayon",
  "squishy",
  "tempfile",

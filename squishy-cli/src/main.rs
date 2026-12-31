@@ -156,7 +156,7 @@ fn main() {
                 None
             };
 
-            let offset = offset.unwrap_or(get_offset(&file).unwrap());
+            let offset = offset.unwrap_or_else(|| get_offset(&file).unwrap());
             let squashfs = SquashFS::from_path_with_offset(&file, offset)
                 .map_err(|_| {
                     SquishyError::InvalidSquashFS(
